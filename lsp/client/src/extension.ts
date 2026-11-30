@@ -1,7 +1,7 @@
 import * as path from "path";
 import * as vscode from "vscode";
 import { watch, writeFileSync } from "fs";
-import { exec } from "child_process";
+import { exec, execFile } from "child_process";
 import * as http from "http";
 import {
   LanguageClient,
@@ -12,6 +12,7 @@ import {
 import * as fs from "fs";
 import { tmpdir } from "os";
 import { parse } from "./grammar/lib/parser/parsing";
+import { parseAllDocuments } from "yaml";
 
 interface Node {
   id: number;
@@ -43,7 +44,7 @@ let tmpterminal: vscode.Terminal | undefined;
 let httpServerProcess: any = null;
 const supportedExtensions = new Set<string>([".dse"]);
 const isCodespace = vscode.env.remoteName === "codespaces";
-const isRemoteSSH = !!process.env.SSH_CONNECTION; 
+const isRemoteSSH = !!process.env.SSH_CONNECTION;
 let astYamlPath: string = "";
 let simulationYamlPath: string = "";
 let cdDirPath: string = "";
@@ -57,6 +58,8 @@ const tmpPreClean = "pre_clean_completed";
 const tmpPreCleanall = "pre_cleanall_completed";
 const tmpSimRun = "sim_run_completed";
 const tmpBuild = "build_completed";
+const tmpGdbDir = "dse_gdb";
+const tmpGdbReady = "gdb_ready";
 const daemonWorkspace = "/var/lib/docker/codespacemount/workspace";
 
 export function activate(context: vscode.ExtensionContext) {
@@ -354,11 +357,11 @@ export function activate(context: vscode.ExtensionContext) {
           );
           waitForFile(tmpPath, () => {
             console.log(`executing ${execFile}`);
-            run(astYamlPath, activeFileDirPath);
+            run(astYamlPath, activeFileDirPath, false);
           });
           removeFile(tmpPath);
         } else {
-          run(astYamlPath, activeFileDirPath);
+          run(astYamlPath, activeFileDirPath, false);
         }
       } else {
         vscode.window.showWarningMessage(
@@ -368,6 +371,288 @@ export function activate(context: vscode.ExtensionContext) {
     }
   });
   context.subscriptions.push(run_cmd);
+
+
+
+  // Register the DSE debug configuration provider.
+  // Register the DSE debug configuration provider.
+  const dseDebugProvider: vscode.DebugConfigurationProvider = {
+    resolveDebugConfiguration: async (folder, config) => {
+      if (
+        config.type !== "cppdbg" ||
+        !config.name?.startsWith("DSE: Debug ")
+      ) {
+        return config;
+      }
+
+      const modelName = config.name.replace("DSE: Debug ", "");
+
+      const projectDir = config.dseProjectDir as string;
+      const simulationYaml = config.dseAstYamlPath as string;
+
+      if (!projectDir || !simulationYaml) {
+        vscode.window.showErrorMessage(
+          "DSE project directory or simulation YAML path is missing from launch.json."
+        );
+        return undefined;
+      }
+
+      try {
+        // Convert paths for the local Windows environment.
+        const projectDirForRun =
+          isCodespace || isRemoteSSH
+            ? projectDir
+            : convertToWinPath(projectDir);
+
+        const simulationYamlForRun =
+          isCodespace || isRemoteSSH
+            ? simulationYaml
+            : convertToWinPath(simulationYaml);
+
+        // Locate the model shared library.
+        const modelLibraryPath = path.join(
+          projectDirForRun,
+          "out",
+          "sim",
+          "model",
+          modelName.toLowerCase(),
+          "lib",
+          `lib${modelName.toLowerCase()}.so`
+        );
+
+        // Inspect DWARF source information.
+        const dwarfInfo = await getDwarfSourceInfo(
+          modelLibraryPath,
+          modelName
+        );
+
+        // Resolve source paths before starting the debugger.
+        if (dwarfInfo.available && dwarfInfo.sourceFiles.length > 0) {
+          const discovery = await discoverLocalSourceFiles(
+            dwarfInfo.sourceFiles
+          );
+
+          if (discovery.unresolved.length > 0) {
+            vscode.window.showWarningMessage(
+              "Source file selection was cancelled or some source files could not be located."
+            );
+            return undefined;
+          }
+
+          // Map resolved source paths for breakpoint validation.
+          const selectedSourcePaths = new Set(
+            Array.from(discovery.matches.values()).map(filePath =>
+              path.resolve(filePath).toLowerCase()
+            )
+          );
+
+          // Give the user an opportunity to set breakpoints.
+          const choice = await vscode.window.showInformationMessage(
+            "Set breakpoints in the opened model source files, then click Continue to start debugging.",
+            "Continue",
+            "Cancel"
+          );
+
+          if (choice !== "Continue") {
+            return undefined;
+          }
+
+          // Collect enabled breakpoints belonging to the resolved source files.
+          const sourceBreakpoints = vscode.debug.breakpoints.filter(
+            breakpoint =>
+              breakpoint instanceof vscode.SourceBreakpoint &&
+              breakpoint.enabled &&
+              selectedSourcePaths.has(
+                path.resolve(breakpoint.location.uri.fsPath).toLowerCase()
+              )
+          );
+
+          if (sourceBreakpoints.length === 0) {
+            vscode.window.showWarningMessage(
+              "No enabled breakpoints found in the selected model source files. Please set at least one breakpoint."
+            );
+            return undefined;
+          }
+
+          // Map DWARF source directories to local source directories.
+          const sourceFileMap: Record<string, string> = {};
+
+          for (const [dwarfPath, localPath] of discovery.matches) {
+            const dwarfDirectory = path.posix.dirname(dwarfPath);
+            const localDirectory = path.dirname(localPath);
+
+            if (
+              sourceFileMap[dwarfDirectory] &&
+              sourceFileMap[dwarfDirectory] !== localDirectory
+            ) {
+              vscode.window.showErrorMessage(
+                `Conflicting source mappings for ${dwarfDirectory}.`
+              );
+              return undefined;
+            }
+
+            sourceFileMap[dwarfDirectory] = localDirectory;
+          }
+
+          config.sourceFileMap = {
+            ...(config.sourceFileMap || {}),
+            ...sourceFileMap
+          };
+
+          console.log("DSE source file mapping:", config.sourceFileMap);
+        }
+
+        // Prepare the Simer terminal.
+        terminal = terminalSetup(terminal, "Simer Debug");
+
+        // Remove any previous GDB-ready marker.
+        const gdbReadyPath = path.join(tmpdir(), tmpGdbReady);
+        removeFile(gdbReadyPath);
+
+        // Start Simer in GDB server mode.
+        run(
+          simulationYamlForRun,
+          projectDirForRun,
+          true,
+          modelName
+        );
+
+        // Wait until Simer reports that GDB is ready.
+        await new Promise<void>((resolve, reject) => {
+          const startTime = Date.now();
+
+          const interval = setInterval(() => {
+            if (fs.existsSync(gdbReadyPath)) {
+              clearInterval(interval);
+              resolve();
+            } else if (Date.now() - startTime > 120000) {
+              clearInterval(interval);
+              reject(
+                new Error("Timed out waiting for Simer GDB server.")
+              );
+            }
+          }, 500);
+        });
+
+        vscode.window.showInformationMessage(
+          `Simer GDB server is ready for ${modelName}.`
+        );
+
+        return config;
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : String(error);
+
+        vscode.window.showErrorMessage(
+          `DSE debug startup failed: ${message}`
+        );
+
+        return undefined;
+      }
+    }
+  };
+
+  context.subscriptions.push(
+    vscode.debug.registerDebugConfigurationProvider(
+      "cppdbg",
+      dseDebugProvider
+    )
+  );
+
+
+  const generateDebugConfigCmd = vscode.commands.registerCommand(
+    "dse.generateDebugConfiguration",
+    async () => {
+      const editor = vscode.window.activeTextEditor;
+
+      if (!editor) {
+        vscode.window.showWarningMessage("Please open a DSE file first.");
+        return;
+      }
+
+      const [
+        filePath,
+        activeFileExt,
+        activeFileName,
+        activeFileDirPath
+      ] = getActiveFileInfo(editor);
+
+      if (!supportedExtensions.has(activeFileExt)) {
+        vscode.window.showWarningMessage("Please open a supported DSE file.");
+        return;
+      }
+
+      const yamlPath = path.join(
+        activeFileDirPath,
+        "out",
+        `${activeFileName}.yaml`
+      );
+
+      astYamlPath =
+        isCodespace || isRemoteSSH
+          ? yamlPath
+          : convertToMntPath(yamlPath.replace(/\\/g, "/"));
+
+      const simulationPath = path.join(
+        activeFileDirPath,
+        "out",
+        "sim",
+        "data",
+        "simulation.yaml"
+      );
+
+      // Reuse existing build outputs when available.
+      if (
+        !fs.existsSync(yamlPath) ||
+        !fs.existsSync(simulationPath)
+      ) {
+        vscode.window.showInformationMessage(
+          "Build outputs not found. Starting DSE build..."
+        );
+
+        // Run the existing Build command.
+        await vscode.commands.executeCommand("Build");
+
+        // Wait for the build to finish successfully.
+        const buildCompletionPath = path.join(
+          tmpdir(),
+          tmpBuild
+        );
+
+        const buildSucceeded = await new Promise<boolean>((resolve) => {
+          const startTime = Date.now();
+
+          const interval = setInterval(() => {
+            if (
+              fs.existsSync(buildCompletionPath) &&
+              fs.existsSync(yamlPath) &&
+              fs.existsSync(simulationPath)
+            ) {
+              clearInterval(interval);
+              resolve(true);
+            } else if (Date.now() - startTime > 180000) {
+              clearInterval(interval);
+              resolve(false);
+            }
+          }, 500);
+        });
+
+        if (!buildSucceeded) {
+          vscode.window.showErrorMessage(
+            "DSE build did not complete successfully. Debug configuration was not generated."
+          );
+          return;
+        }
+      }
+
+      // Generate or update launch.json.
+      generateDebugLaunchConfig(activeFileDirPath);
+    }
+  );
+
+  context.subscriptions.push(generateDebugConfigCmd);
+
+
 
   const clean_cmd = vscode.commands.registerCommand("Clean", () => {
     clearTempFiles();
@@ -448,6 +733,603 @@ export function activate(context: vscode.ExtensionContext) {
   client.start();
 }
 
+
+function getFileUriMounts(dseFilePath: string): string[] {
+  const content = fs.readFileSync(dseFilePath, "utf8");
+  const lines = content.split(/\r?\n/);
+
+  const dependencyPaths = new Set<string>();
+  let inUsesSection = false;
+
+  for (const line of lines) {
+    const trimmedLine = line.trim();
+
+    if (!trimmedLine || trimmedLine.startsWith("#")) {
+      if (inUsesSection && !trimmedLine) {
+        inUsesSection = false;
+      }
+      continue;
+    }
+
+    if (trimmedLine === "uses") {
+      inUsesSection = true;
+      continue;
+    }
+
+    if (!inUsesSection) {
+      continue;
+    }
+
+    const tokens = trimmedLine.split(/\s+/);
+    const fileUri = tokens.find(token => token.startsWith("file://"));
+
+    if (!fileUri) {
+      continue;
+    }
+
+    let dependencyPath: string;
+
+    try {
+      const uri = new URL(fileUri);
+
+      if (uri.protocol !== "file:" || uri.hostname) {
+        throw new Error("Only local file:// URIs are supported.");
+      }
+
+      dependencyPath = decodeURIComponent(uri.pathname);
+    } catch (error) {
+      throw new Error(
+        `Invalid file URI "${fileUri}": ${error}`
+      );
+    }
+
+    if (!path.posix.isAbsolute(dependencyPath)) {
+      throw new Error(
+        `file:// dependency must use an absolute path: ${fileUri}`
+      );
+    }
+
+    // The extension runs on Windows for local WSL development.
+    const localPath = !isCodespace && !isRemoteSSH
+      ? convertToWinPath(dependencyPath)
+      : dependencyPath;
+
+    if (!fs.existsSync(localPath)) {
+      throw new Error(
+        `Referenced file:// dependency does not exist: ${dependencyPath}`
+      );
+    }
+
+    dependencyPaths.add(path.posix.normalize(dependencyPath));
+  }
+
+  // Mount each dependency at the same absolute path inside the builder.
+  return Array.from(dependencyPaths).map(dependencyPath =>
+    `-v "${dependencyPath}:${dependencyPath}:ro"`
+  );
+}
+
+
+function generateDebugLaunchConfig(activeFileDirPath: string): void {
+  try {
+    const simDir = path.join(activeFileDirPath, "out", "sim");
+
+    // Generate launch.json in the DSE project root.
+    const workspaceFolder = vscode.workspace.getWorkspaceFolder(
+      vscode.Uri.file(activeFileDirPath)
+    );
+
+    if (!workspaceFolder) {
+      throw new Error("Could not determine the DSE workspace root.");
+    }
+
+    const vscodeDir = path.join(
+      workspaceFolder.uri.fsPath,
+      ".vscode"
+    );
+
+    const launchJsonPath = path.join(vscodeDir, "launch.json");
+
+    // Read models from the generated simulation metadata.
+    const modelNames = getSimulationModelNames(activeFileDirPath);
+
+    if (modelNames.length === 0) {
+      console.warn("No models found. Skipping launch.json generation.");
+      return;
+    }
+
+    const gdbExecutablePath = getGdbExecutablePath();
+
+    const simDirForDebugger =
+      isCodespace || isRemoteSSH
+        ? simDir
+        : convertToMntPath(simDir.replace(/\\/g, "/"));
+
+    const workingDirectory =
+      isCodespace || isRemoteSSH
+        ? activeFileDirPath
+        : convertToMntPath(activeFileDirPath.replace(/\\/g, "/"));
+
+    // Generate the DSE debugger configurations.
+    const dseConfigurations = modelNames.map((modelName) => {
+      const modelLibraryPath = path.posix.join(
+        simDirForDebugger.replace(/\\/g, "/"),
+        "model",
+        modelName.toLowerCase(),
+        "lib"
+      );
+
+      const config: Record<string, any> = {
+        name: `DSE: Debug ${modelName}`,
+        type: "cppdbg",
+        request: "launch",
+        dseProjectDir: workingDirectory,
+        dseAstYamlPath: astYamlPath,
+        program: gdbExecutablePath,
+        cwd: workingDirectory,
+        MIMode: "gdb",
+        targetArchitecture: "x64",
+        customLaunchSetupCommands: [
+          {
+            text: "-target-select remote localhost:2159",
+            description: "Connect to Simer GDB server",
+            ignoreFailures: false
+          }
+        ],
+        launchCompleteCommand: "None",
+        stopAtConnect: true,
+        stopAtEntry: false,
+        additionalSOLibSearchPath: modelLibraryPath,
+        setupCommands: [
+          {
+            text: "set pagination off",
+            ignoreFailures: true
+          },
+          {
+            text: "set debuginfod enabled off",
+            ignoreFailures: true
+          },
+          {
+            text: "set breakpoint pending on",
+            ignoreFailures: true
+          }
+        ]
+      };
+
+      if (!isCodespace && !isRemoteSSH) {
+        config.pipeTransport = {
+          pipeCwd: "C:\\Windows\\System32",
+          pipeProgram: "C:\\Windows\\System32\\wsl.exe",
+          pipeArgs: [
+            "-d",
+            "Ubuntu-22.04",
+            "--exec",
+            "/bin/bash",
+            "-c"
+          ],
+          debuggerPath: "/usr/bin/gdb"
+        };
+      }
+
+      return config;
+    });
+
+    // Preserve existing launch configurations and other properties.
+    let launchConfig: Record<string, any> = {
+      version: "0.2.0",
+      configurations: []
+    };
+
+    if (fs.existsSync(launchJsonPath)) {
+      const existingContent = fs.readFileSync(launchJsonPath, "utf8");
+
+      try {
+        launchConfig = JSON.parse(existingContent);
+
+        if (
+          !launchConfig ||
+          typeof launchConfig !== "object" ||
+          Array.isArray(launchConfig)
+        ) {
+          throw new Error("Invalid launch.json structure.");
+        }
+
+        if (
+          launchConfig.configurations !== undefined &&
+          !Array.isArray(launchConfig.configurations)
+        ) {
+          throw new Error(
+            "The configurations property in launch.json must be an array."
+          );
+        }
+      } catch (error) {
+        throw new Error(
+          `Could not safely read existing launch.json. ` +
+          `It was not modified. Details: ${error}`
+        );
+      }
+    }
+
+    const existingConfigurations =
+      launchConfig.configurations || [];
+
+    // Keep user configurations and remove only previously generated DSE ones.
+    const userConfigurations = existingConfigurations.filter(
+      (config: any) =>
+        typeof config.name !== "string" ||
+        !config.name.startsWith("DSE: Debug ")
+    );
+
+    launchConfig.configurations = [
+      ...userConfigurations,
+      ...dseConfigurations
+    ];
+
+    // Preserve the existing version and other top-level properties.
+    if (!launchConfig.version) {
+      launchConfig.version = "0.2.0";
+    }
+
+    fs.mkdirSync(vscodeDir, { recursive: true });
+
+    fs.writeFileSync(
+      launchJsonPath,
+      JSON.stringify(launchConfig, null, 2) + "\n",
+      "utf8"
+    );
+
+    console.log(
+      `Updated debugger configuration: ${launchJsonPath}`
+    );
+
+    vscode.window.showInformationMessage(
+      "DSE debugger configurations updated."
+    );
+
+  } catch (error) {
+    console.error("Failed to generate debugger configuration:", error);
+
+    vscode.window.showErrorMessage(
+      `Failed to generate debugger configuration: ${error}`
+    );
+  }
+}
+
+
+function getGdbExecutablePath(): string {
+  const executablePath = path.join(
+    tmpdir(),
+    tmpGdbDir,
+    "modelc-simer"
+  );
+
+  return isCodespace || isRemoteSSH
+    ? executablePath
+    : convertToMntPath(executablePath.replace(/\\/g, "/"));
+}
+
+function getSimulationModelNames(activeFileDirPath: string): string[] {
+  const simulationPath = path.join(
+    activeFileDirPath,
+    "out",
+    "sim",
+    "data",
+    "simulation.yaml"
+  );
+
+  if (!fs.existsSync(simulationPath)) {
+    throw new Error(`Simulation YAML not found: ${simulationPath}`);
+  }
+
+  const yamlContent = fs.readFileSync(simulationPath, "utf8");
+  const documents = parseAllDocuments(yamlContent);
+
+  const modelNames: string[] = [];
+
+  for (const document of documents) {
+    const data = document.toJS();
+
+    if (data?.kind === "Stack" && Array.isArray(data.spec?.models)) {
+      for (const model of data.spec.models) {
+        if (typeof model.name === "string") {
+          modelNames.push(model.name);
+        }
+      }
+    }
+  }
+
+  return [...new Set(modelNames)];
+}
+
+
+interface DwarfSourceInfo {
+  available: boolean;
+  sourceFiles: string[];
+}
+
+function executeReadelf(
+  args: string[],
+  libraryPath: string
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (isCodespace || isRemoteSSH) {
+      execFile("readelf", args, { maxBuffer: 20 * 1024 * 1024 },
+        (error, stdout, stderr) => {
+          if (error) {
+            reject(new Error(stderr || error.message));
+            return;
+          }
+          resolve(stdout);
+        }
+      );
+    } else {
+      const linuxLibraryPath = convertToMntPath(
+        libraryPath.replace(/\\/g, "/")
+      );
+
+      execFile(
+        "wsl.exe",
+        [
+          "-d",
+          "Ubuntu-22.04",
+          "--exec",
+          "readelf",
+          ...args,
+          linuxLibraryPath
+        ],
+        { maxBuffer: 20 * 1024 * 1024 },
+        (error, stdout, stderr) => {
+          if (error) {
+            reject(new Error(stderr || error.message));
+            return;
+          }
+          resolve(stdout);
+        }
+      );
+    }
+  });
+}
+
+async function getDwarfSourceInfo(
+  libraryPath: string,
+  modelName: string
+): Promise<DwarfSourceInfo> {
+  try {
+    // Check whether the library contains the required DWARF sections.
+    const sectionOutput = await executeReadelf(
+      ["-S", "--wide"],
+      libraryPath
+    );
+
+    const hasDebugInfo =
+      /\.z?debug_info\b/.test(sectionOutput);
+
+    const hasDebugLine =
+      /\.z?debug_line\b/.test(sectionOutput);
+
+    if (!hasDebugInfo || !hasDebugLine) {
+      vscode.window.showWarningMessage(
+        `Debug information is unavailable in ${modelName}.so. ` +
+        "Source-level debugging may not be possible. " +
+        "Please rebuild the model with debug information enabled (for example, -g)."
+      );
+
+      return {
+        available: false,
+        sourceFiles: []
+      };
+    }
+
+    // Extract compilation-unit information from DWARF.
+    const dwarfOutput = await executeReadelf(
+      ["--debug-dump=info", "--wide"],
+      libraryPath
+    );
+
+    const compilationUnits = dwarfOutput.split(
+      /(?=^\s*<0><)/m
+    );
+
+    const sourceFiles = new Set<string>();
+
+    for (const unit of compilationUnits) {
+      if (!unit.includes("DW_TAG_compile_unit")) {
+        continue;
+      }
+
+      const nameMatch = unit.match(
+        /DW_AT_name\s*:\s*(.+)/
+      );
+
+      const compDirMatch = unit.match(
+        /DW_AT_comp_dir\s*:\s*(.+)/
+      );
+
+      if (!nameMatch) {
+        continue;
+      }
+
+      const extractAttributeValue = (
+        match: RegExpMatchArray | null
+      ): string => {
+        if (!match) {
+          return "";
+        }
+
+        const value = match[1].trim();
+
+        // Remove DWARF form and optional offset metadata.
+        const valueMatch = value.match(
+          /^\([^)]*\)\s*(?:\(offset:\s*[^)]*\):\s*)?(.*)$/
+        );
+
+        return valueMatch ? valueMatch[1].trim() : value;
+      };
+
+      const sourceName = extractAttributeValue(nameMatch);
+      const compilationDir = extractAttributeValue(compDirMatch);
+
+      if (
+        !sourceName ||
+        sourceName === "<built-in>" ||
+        sourceName.startsWith("<")
+      ) {
+        continue;
+      }
+
+      const sourcePath = path.posix.isAbsolute(sourceName)
+        ? path.posix.normalize(sourceName)
+        : path.posix.normalize(
+          path.posix.join(compilationDir, sourceName)
+        );
+
+      sourceFiles.add(sourcePath);
+    }
+
+    const files = [...sourceFiles];
+
+    console.log(
+      `DWARF source files for ${modelName}:`,
+      files
+    );
+
+    if (files.length === 0) {
+      vscode.window.showWarningMessage(
+        `DWARF debug information exists in ${modelName}.so, ` +
+        "but no compilation-unit source paths could be extracted."
+      );
+    }
+
+    return {
+      available: true,
+      sourceFiles: files
+    };
+
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : String(error);
+
+    vscode.window.showErrorMessage(
+      `Unable to inspect debug information in ${modelName}.so: ${message}`
+    );
+
+    return {
+      available: false,
+      sourceFiles: []
+    };
+  }
+}
+
+
+interface SourceDiscoveryResult {
+  matches: Map<string, string>;
+  ambiguous: Map<string, string[]>;
+  unresolved: string[];
+}
+
+
+async function discoverLocalSourceFiles(
+  dwarfSourceFiles: string[]
+): Promise<SourceDiscoveryResult> {
+  const matches = new Map<string, string>();
+  const ambiguous = new Map<string, string[]>();
+  const unresolved: string[] = [];
+
+  // Collect C/C++ files currently open in VS Code.
+  const openSourceFiles = vscode.workspace.textDocuments.filter(
+    document =>
+      document.uri.scheme === "file" &&
+      [
+        ".c", ".cc", ".cpp", ".cxx",
+        ".h", ".hh", ".hpp", ".hxx"
+      ].includes(path.extname(document.uri.fsPath).toLowerCase())
+  );
+
+  for (const dwarfPath of dwarfSourceFiles) {
+    let selectedPath: string | undefined;
+
+    // Use the DWARF path directly if it exists locally.
+    if (fs.existsSync(dwarfPath)) {
+      selectedPath = dwarfPath;
+    } else {
+      // Prepare choices from files already open in VS Code.
+      const quickPickItems: (vscode.QuickPickItem & {
+        filePath?: string;
+        browse?: boolean;
+      })[] = openSourceFiles.map(document => ({
+        label: path.basename(document.uri.fsPath),
+        description: document.uri.fsPath,
+        filePath: document.uri.fsPath
+      }));
+
+      // Allow the user to browse for another source file.
+      quickPickItems.push({
+        label: "$(folder-opened) Browse for another file...",
+        description: "Select the corresponding local source file",
+        browse: true
+      });
+
+      const selected = await vscode.window.showQuickPick(
+        quickPickItems,
+        {
+          title: "DSE Debug: Locate Source File",
+          placeHolder: `Could not find "${dwarfPath}". Select its local source file.`,
+          ignoreFocusOut: true,
+          matchOnDescription: true
+        }
+      );
+
+      if (!selected) {
+        unresolved.push(dwarfPath);
+        continue;
+      }
+
+      selectedPath = selected.filePath;
+
+      // Open the file picker if the user chooses Browse.
+      if (selected.browse) {
+        const selectedFiles = await vscode.window.showOpenDialog({
+          canSelectFiles: true,
+          canSelectFolders: false,
+          canSelectMany: false,
+          openLabel: "Select Source File",
+          filters: {
+            "C/C++ Source Files": [
+              "c", "cc", "cpp", "cxx",
+              "h", "hh", "hpp", "hxx"
+            ]
+          }
+        });
+
+        selectedPath = selectedFiles?.[0]?.fsPath;
+      }
+    }
+
+    if (!selectedPath) {
+      unresolved.push(dwarfPath);
+      continue;
+    }
+
+    // Always open and display the resolved source file.
+    const sourceUri = vscode.Uri.file(selectedPath);
+    const document = await vscode.workspace.openTextDocument(sourceUri);
+
+    await vscode.window.showTextDocument(document, {
+      preview: false,
+      preserveFocus: false
+    });
+
+    matches.set(dwarfPath, selectedPath);
+  }
+
+  return {
+    matches,
+    ambiguous,
+    unresolved
+  };
+}
+
+
 vscode.window.onDidCloseTerminal((closedTerminal) => {
   if (closedTerminal === terminal) {
     terminal = undefined;
@@ -490,12 +1372,32 @@ function build(
   activeFileName: string,
   astJsonPath: string,
 ) {
-  const DSE_BUILDER_IMAGE = "ghcr.io/boschglobal/dse-builder:latest";
+  // const DSE_BUILDER_IMAGE = "ghcr.io/boschglobal/dse-builder:latest";
+  const DSE_BUILDER_IMAGE = "dse-builder:test"; //////////////////////// NEED TO TEST THE IMAGE PROPERLY ///////////////////////////////////////////////
+
   const dockerConfigDir = isCodespace
-                        ? "/var/lib/docker/codespacemount/.persistedshare/.docker"
-                        : `\${DOCKER_CONFIG:-$HOME/.docker}`;
+    ? "/var/lib/docker/codespacemount/.persistedshare/.docker"
+    : `\${DOCKER_CONFIG:-$HOME/.docker}`;
   const dseScriptName = path.basename(filePath);
   const workdir = activeFileDirPath;
+  // Ensure the output directory exists before the builder writes generated files.
+  fs.mkdirSync(path.join(workdir, "out"), { recursive: true });
+
+  // Discover local file:// dependencies from the DSE script.
+  let fileUriMounts: string[];
+
+  try {
+    fileUriMounts = getFileUriMounts(filePath);
+  } catch (error) {
+    vscode.window.showErrorMessage(
+      `Unable to resolve DSE file dependencies: ${error}`
+    );
+    return;
+  }
+
+  const fileUriMountArgs = fileUriMounts.length > 0
+    ? `${fileUriMounts.join(" \\\n          ")} \\\n`
+    : "";
 
   const tmpPathBuild = path.join(tmpdir(), "build_completed");
   const buildCompletionStatusFile = isCodespace || isRemoteSSH
@@ -536,7 +1438,7 @@ function build(
           -v ${dockerConfigDir}:/docker-config:ro \\
           -v ${workdirMnt}:/workdir \\
           -v ${repoRootMnt}:/repo \\
-          -w ${projDir} \\
+          ${fileUriMountArgs}-w ${projDir} \\
           ${envFileArg}-e DOCKER_CONFIG=/docker-config \\
           -e HOME=/workdir \\
           -e PROJDIR=${projDir} \\
@@ -550,6 +1452,7 @@ function build(
         const cmd = dockerLoginNeeded()
           ? `${loginCmd} && ${dockerCmd}`
           : dockerCmd;
+        console.log("Generated Docker command:", JSON.stringify(cmd));
         terminal?.sendText(cmd);
       });
     });
@@ -611,7 +1514,7 @@ function build(
             -v ${dockerWorkdir}:/workdir \\
             -v ${daemonWorkspace}:/workspaces \\
             -v ${dockerRepoRoot}:/repo \\
-            -w ${projDir} \\
+            ${fileUriMountArgs}-w ${projDir} \\
             ${envFileArg}-e DOCKER_CONFIG=/docker-config \\
             -e HOME=/workdir \\
             -e PROJDIR=${projDir} \\
@@ -625,6 +1528,7 @@ function build(
           const cmd = dockerLoginNeeded()
             ? `${loginCmd} && ${dockerCmd}`
             : dockerCmd;
+          console.log("Generated Docker command:", JSON.stringify(cmd));
           terminal?.sendText(cmd);
         });
       });
@@ -659,28 +1563,85 @@ function build(
   }, checkInterval);
 }
 
-function run(astYamlPath: string, activeFileDirPath: string) {
+function run(
+  astYamlPath: string,
+  activeFileDirPath: string,
+  debug: boolean,
+  debugModel?: string
+) {
   const DSE_SIMER_IMAGE = "ghcr.io/boschglobal/dse-simer:latest";
   const simPath = isCodespace || isRemoteSSH
     ? path.join(activeFileDirPath.replace("/workspaces", daemonWorkspace), "out/sim")
-    : convertToMntPath(path.join(activeFileDirPath, "out/sim").replace(/\\/g, "/"));
+    : convertToMntPath(
+      path.join(activeFileDirPath, "out/sim").replace(/\\/g, "/")
+    );
 
   const tmpPath = path.join(tmpdir(), tmpSimRun);
   const simCompletionStatusFile = isCodespace || isRemoteSSH
     ? tmpPath
     : convertToMntPath(tmpPath.replace(/\\/g, "/"));
+
+  const gdbExecutablePath = getGdbExecutablePath();
+
+  const extractGdbExecutable = debug
+    ? `(
+        container_id=$(docker create "${DSE_SIMER_IMAGE}") &&
+        mkdir -p "$(dirname "${gdbExecutablePath}")" &&
+        docker cp "$container_id:/usr/local/bin/modelc" "${gdbExecutablePath}" &&
+        docker rm "$container_id" >/dev/null &&
+        chmod +x "${gdbExecutablePath}"
+      ) && `
+    : "";
+
   // Docker command for running simulation
-  const dockerCmd = `docker run -it --rm -v ${simPath}:/sim ${DSE_SIMER_IMAGE} && touch ${simCompletionStatusFile}`;
+  const debugParams = debug && debugModel
+    ? `-gdbserver ${debugModel} -logger 2 -timeout 5`
+    : "";
+
+  const debugPort = debug && debugModel
+    ? "-p 2159:2159"
+    : "";
+
+  // Stop any previous Simer debug container using port 2159.
+  const stopPreviousSimer = debug && debugModel
+    ? `docker ps -q --filter ancestor=${DSE_SIMER_IMAGE} --filter publish=2159 | xargs -r docker kill && `
+    : "";
+
+  const dockerCmd = debug && debugModel
+    ? `${stopPreviousSimer}${extractGdbExecutable}container_id=$(docker run -d --rm \
+      ${debugPort} \
+      -v ${simPath}:/sim \
+      ${DSE_SIMER_IMAGE} ${debugParams}) && \
+      echo "Waiting for GDB server..." && \
+      until docker logs "$container_id" 2>&1 | grep -q "Listening on port 2159"; do \
+        if ! docker inspect -f '{{.State.Running}}' "$container_id" 2>/dev/null | grep -q true; then \
+          echo "Simer exited before GDB server became ready"; \
+          docker logs "$container_id"; \
+          exit 1; \
+        fi; \
+        sleep 0.2; \
+      done && \
+      touch ${isCodespace || isRemoteSSH
+      ? path.join(tmpdir(), tmpGdbReady)
+      : convertToMntPath(path.join(tmpdir(), tmpGdbReady).replace(/\\/g, "/"))} && \
+      docker logs -f "$container_id"`
+    : `${extractGdbExecutable}docker run -it --rm \
+      -v ${simPath}:/sim \
+      ${DSE_SIMER_IMAGE} && touch ${simCompletionStatusFile}`;
+
+
   terminal?.sendText(`docker pull ${DSE_SIMER_IMAGE}`);
   terminal?.sendText(dockerCmd);
 
   const execFile = "post_run.sh";
   const postRunPath = path.join(activeFileDirPath, execFile);
+
   if (fs.existsSync(postRunPath)) {
     waitForFile(tmpPath, () => {
       console.log(`executing ${execFile}`);
       terminal?.sendText(`sh ${execFile}`);
     });
+
     removeFile(tmpPath);
   }
 }
@@ -770,30 +1731,39 @@ function clearTempFiles() {
     tmpPreCleanall,
     tmpSimRun,
     tmpBuild,
+    tmpGdbReady,
   ];
   fileNames.forEach((file) => {
     const fullPath = path.join(tmpdir(), file);
+
     try {
-      removeFile(fullPath);
+      if (fs.existsSync(fullPath)) {
+        fs.rmSync(fullPath, { recursive: true, force: true });
+      }
     } catch (err) {
-      console.error(err);
+      console.error(`Could not remove temporary path ${fullPath}:`, err);
     }
   });
 }
 
 function terminalSetup(
   terminal: vscode.Terminal | undefined,
+  name?: string,
 ): vscode.Terminal | undefined {
-  if (!terminal || terminal.exitStatus !== undefined) {
+  const terminalName = name ?? (
+    isCodespace || isRemoteSSH ? "Codespace Terminal" : "WSL Terminal"
+  );
+
+  if (!terminal || terminal.exitStatus !== undefined || terminal.name !== terminalName) {
     if (isCodespace || isRemoteSSH) {
       terminal = vscode.window.createTerminal({
-        name: "Codespace Terminal",
+        name: terminalName,
         shellPath: "/bin/bash",
       });
       console.log("Running inside GitHub Codespaces");
     } else {
       terminal = vscode.window.createTerminal({
-        name: "WSL Terminal",
+        name: terminalName,
         shellPath: "wsl.exe",
       });
       console.log("Running on local VS Code");
