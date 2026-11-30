@@ -16,7 +16,9 @@
     "engines": {
         "vscode": "^1.75.0"
     },
-    "extensionDependencies": [],
+    "extensionDependencies": [
+        "ms-vscode.cpptools"
+    ],
     "activationEvents": [
         "onLanguage:dse",
         "onStartupFinished"
@@ -78,6 +80,12 @@
                 "key": "ctrl+k v",
                 "mac": "cmd+k v",
                 "when": "editorLangId == dse"
+            },
+            {
+                "command": "dse.debugSimulation",
+                "key": "ctrl+f5",
+                "mac": "cmd+f5",
+                "when": "editorTextFocus && editorLangId == dse"
             }
         ],
         "menus": {
@@ -105,6 +113,11 @@
             {
                 "command": "Build",
                 "title": "Build",
+                "category": "DSE"
+            },
+            {
+                "command": "dse.generateDebugConfiguration",
+                "title": "Generate Debug Configuration",
                 "category": "DSE"
             },
             {
@@ -155,6 +168,7 @@
         "typescript-eslint": "^8.72.1"
     },
     "dependencies": {
-        "chevrotain": "^13.0.0"
+        "chevrotain": "^13.0.0",
+        "yaml": "^2.0.0"
     }
 }
