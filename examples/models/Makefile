@@ -6,6 +6,7 @@ export PACKAGE_VERSION ?= 0.0.1
 export PACKAGE_ARCH ?= linux-amd64
 export PLATFORM_OS := $(word 1,$(subst -, ,$(PACKAGE_ARCH)))
 export PLATFORM_ARCH := $(word 2,$(subst -, ,$(PACKAGE_ARCH)))
+export BUILD_TYPE ?= Debug
 
 DSE_MODELC_REPO ?= https://github.com/boschglobal/dse.modelc
 DSE_MODELC_VERSION ?= 2.3.9
@@ -18,6 +19,7 @@ DOCKER_BUILDER_CMD := docker run -t --rm \
 	--env PACKAGE_ARCH=$(PACKAGE_ARCH) \
 	--env PACKAGE_VERSION=$(PACKAGE_VERSION) \
 	--env DSE_MODELC_LIB_URL=$(DSE_MODELC_LIB_URL) \
+	--env BUILD_TYPE=$(BUILD_TYPE) \
 	--volume $$(pwd):/tmp/repo \
 	--workdir /tmp/repo \
 	$(GCC_BUILDER_IMAGE)
@@ -48,7 +50,7 @@ do-build:
 	@if [ ! -d "build" ]; then \
 		mkdir -p build; \
 		cd build; \
-		cmake .. ; \
+		cmake -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) .. ; \
 	fi
 # Build incremental.
 	@cd build; make
