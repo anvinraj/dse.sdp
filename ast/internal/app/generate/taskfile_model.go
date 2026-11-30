@@ -405,8 +405,10 @@ func genericModelTask(model ast.Model, modelUses ast.Uses) Task {
 			}
 			if modelUses.Name != "" {
 				om.Set("REPO", repo)
-				if modelUses.Version != nil {
-					om.Set("TAG", cleanTag(*modelUses.Version))
+				if v := modelUses.Version; v != nil {
+					tag := cleanTag(*v)
+					om.Set("TAG", tag)
+					om.Set("PACKAGE_VERSION", tag)
 				}
 			}
 			om.Set("MODEL", model.Name)
