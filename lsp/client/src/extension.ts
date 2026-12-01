@@ -372,9 +372,6 @@ export function activate(context: vscode.ExtensionContext) {
   });
   context.subscriptions.push(run_cmd);
 
-
-
-  // Register the DSE debug configuration provider.
   // Register the DSE debug configuration provider.
   const dseDebugProvider: vscode.DebugConfigurationProvider = {
     resolveDebugConfiguration: async (folder, config) => {
@@ -398,16 +395,15 @@ export function activate(context: vscode.ExtensionContext) {
       }
 
       try {
-        // Convert paths for the local Windows environment.
-        const projectDirForRun =
-          isCodespace || isRemoteSSH
-            ? projectDir
-            : convertToWinPath(projectDir);
+        const isWindowsHost = process.platform === "win32";
 
-        const simulationYamlForRun =
-          isCodespace || isRemoteSSH
-            ? simulationYaml
-            : convertToWinPath(simulationYaml);
+        const projectDirForRun = isWindowsHost
+          ? convertToWinPath(projectDir)
+          : projectDir;
+
+        const simulationYamlForRun = isWindowsHost
+          ? convertToWinPath(simulationYaml)
+          : simulationYaml;
 
         // Locate the model shared library.
         const modelLibraryPath = path.join(
@@ -478,7 +474,9 @@ export function activate(context: vscode.ExtensionContext) {
           const sourceFileMap: Record<string, string> = {};
 
           for (const [dwarfPath, localPath] of discovery.matches) {
-            const dwarfDirectory = path.posix.dirname(dwarfPath);
+            const dwarfDirectory = /^[a-zA-Z]:[\\/]/.test(dwarfPath)
+              ? path.win32.dirname(dwarfPath)
+              : path.posix.dirname(dwarfPath);
             const localDirectory = path.dirname(localPath);
 
             if (
@@ -1037,7 +1035,6 @@ function getSimulationModelNames(activeFileDirPath: string): string[] {
       }
     }
   }
-
   return [...new Set(modelNames)];
 }
 
@@ -1052,17 +1049,9 @@ function executeReadelf(
   libraryPath: string
 ): Promise<string> {
   return new Promise((resolve, reject) => {
-    if (isCodespace || isRemoteSSH) {
-      execFile("readelf", args, { maxBuffer: 20 * 1024 * 1024 },
-        (error, stdout, stderr) => {
-          if (error) {
-            reject(new Error(stderr || error.message));
-            return;
-          }
-          resolve(stdout);
-        }
-      );
-    } else {
+
+    // Local Windows VS Code: execute readelf through WSL.
+    if (process.platform === "win32") {
       const linuxLibraryPath = convertToMntPath(
         libraryPath.replace(/\\/g, "/")
       );
@@ -1083,6 +1072,23 @@ function executeReadelf(
             reject(new Error(stderr || error.message));
             return;
           }
+
+          resolve(stdout);
+        }
+      );
+
+    } else {
+      // Codespaces, DevDock and Remote SSH: execute natively.
+      execFile(
+        "readelf",
+        [...args, libraryPath],
+        { maxBuffer: 20 * 1024 * 1024 },
+        (error, stdout, stderr) => {
+          if (error) {
+            reject(new Error(stderr || error.message));
+            return;
+          }
+
           resolve(stdout);
         }
       );
@@ -1177,12 +1183,24 @@ async function getDwarfSourceInfo(
         continue;
       }
 
-      const sourcePath = path.posix.isAbsolute(sourceName)
-        ? path.posix.normalize(sourceName)
-        : path.posix.normalize(
+      const isWindowsAbsolute = (value: string) =>
+        /^[a-zA-Z]:[\\/]/.test(value);
+
+      let sourcePath: string;
+
+      if (isWindowsAbsolute(sourceName)) {
+        sourcePath = path.win32.normalize(sourceName);
+      } else if (path.posix.isAbsolute(sourceName)) {
+        sourcePath = path.posix.normalize(sourceName);
+      } else if (isWindowsAbsolute(compilationDir)) {
+        sourcePath = path.win32.normalize(
+          path.win32.join(compilationDir, sourceName)
+        );
+      } else {
+        sourcePath = path.posix.normalize(
           path.posix.join(compilationDir, sourceName)
         );
-
+      }
       sourceFiles.add(sourcePath);
     }
 
@@ -1248,10 +1266,10 @@ async function discoverLocalSourceFiles(
   for (const dwarfPath of dwarfSourceFiles) {
     let selectedPath: string | undefined;
 
-    // Use the DWARF path directly if it exists locally.
-    if (fs.existsSync(dwarfPath)) {
-      selectedPath = dwarfPath;
-    } else {
+    // Automatically resolve the DWARF path for the current extension host.
+    selectedPath = resolveDwarfSourcePath(dwarfPath);
+
+    if (!selectedPath) {
       // Prepare choices from files already open in VS Code.
       const quickPickItems: (vscode.QuickPickItem & {
         filePath?: string;
@@ -1561,6 +1579,22 @@ function build(
       clearInterval(interval);
     }
   }, checkInterval);
+}
+
+function resolveDwarfSourcePath(
+  dwarfPath: string
+): string | undefined {
+  const candidates = [dwarfPath];
+
+  // Convert WSL mount paths only when the extension host is Windows.
+  if (
+    process.platform === "win32" &&
+    /^\/mnt\/[a-z]\//i.test(dwarfPath)
+  ) {
+    candidates.push(convertToWinPath(dwarfPath));
+  }
+
+  return candidates.find(candidate => fs.existsSync(candidate));
 }
 
 function run(
