@@ -28,13 +28,19 @@
         },
         "ghcr.io/devcontainers/features/node:1": {
             "version": "latest"
+        },
+        "ghcr.io/devcontainers/features/docker-outside-of-docker:1": {
+            "version": "latest",
+            "enableNonRootDocker": true
         }
     },
     "remoteUser": "vscode",
     "runArgs": [
         "--env-file", ".devcontainer/devcontainer.env"
     ],
-    "postCreateCommand": "mkdir -p ~/.local/bin && pipx install --force uv && npm install -g http-server && python3 -m pip install --no-cache-dir notebook asammdf && make && make install || true && cd lsp && make install",
+    "remoteEnv": {},
+    "onCreateCommand": [],
+    "postCreateCommand": "mkdir -p ~/.local/bin && pipx install --force uv && npm install -g http-server && python3 -m pip install --no-cache-dir notebook asammdf && make && make install",
     "forwardPorts": [3001],
     "portsAttributes": {
         "2159": {
