@@ -24,7 +24,7 @@
         },
         "ghcr.io/devcontainers/features/python:1": {
             "version": "3.12",
-            "installTools": true
+            "installTools": false
         },
         "ghcr.io/devcontainers/features/node:1": {
             "version": "latest"
@@ -40,7 +40,7 @@
     ],
     "remoteEnv": {},
     "onCreateCommand": [],
-    "postCreateCommand": "mkdir -p ~/.local/bin && pipx install --force uv && npm install -g http-server && python3 -m pip install --no-cache-dir notebook asammdf && make && make install",
+    "postCreateCommand": "mkdir -p ~/.local/bin && curl -LsSf https://astral.sh/uv/install.sh | sh && npm install -g http-server && uv venv .venv && .venv/bin/pip install --no-cache-dir notebook asammdf && make && make install",
     "forwardPorts": [3001],
     "portsAttributes": {
         "2159": {
