@@ -40,7 +40,7 @@
     ],
     "remoteEnv": {},
     "onCreateCommand": [],
-    "postCreateCommand": "python3 -m pip install --user pipx && python3 -m pipx ensurepath && mkdir -p ~/.local/bin && ~/.local/bin/pipx install --force uv && npm install -g http-server && python3 -m pip install --no-cache-dir notebook asammdf && make && make install",
+    "postCreateCommand": "mkdir -p ~/.local/bin ~/.local/share/pipx ~/.local/share/man && export PIPX_HOME=$HOME/.local/share/pipx && export PIPX_BIN_DIR=$HOME/.local/bin && export PIPX_MAN_DIR=$HOME/.local/share/man && python3 -m pip install --user pipx && python3 -m pipx install --force uv && npm install -g http-server && python3 -m pip install --no-cache-dir notebook asammdf && make && make install",
     "forwardPorts": [3001],
     "portsAttributes": {
         "2159": {
