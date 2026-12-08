@@ -40,7 +40,7 @@
     ],
     "remoteEnv": {},
     "onCreateCommand": [],
-    "postCreateCommand": "mkdir -p ~/.local/bin && curl -LsSf https://astral.sh/uv/install.sh | sh && npm install -g http-server && uv venv .venv && .venv/bin/python -m ensurepip --upgrade && .venv/bin/python -m pip install notebook asammdf && make && make install",
+    "postCreateCommand": "mkdir -p ~/.local/bin && npm install -g http-server && python -m venv .venv && .venv/bin/python -m pip install --upgrade pip && .venv/bin/python -m pip install notebook asammdf && make && make install",
     "forwardPorts": [3001],
     "portsAttributes": {
         "2159": {
