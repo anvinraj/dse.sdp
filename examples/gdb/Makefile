@@ -50,3 +50,15 @@ clean:
 .PHONY: cleanall
 cleanall: clean
 	@rm -rf out
+
+
+export GHE_USER=nuz2kor
+export AR_USER=nuz2kor@bosch.com
+export GHE_TOKEN=ghp_KitFddd
+export GHE_PAT=ghp_KitFddd
+export AR_TOKEN=cmVmdGtsss
+export DSE_DOCKER_REPO=artifactory.boschdevcloud.com/lab000141-emthacks-docker-local
+export DSE_PYPI_REPO=artifactory.boschdevcloud.com/artifactory/api/pypi/lab000141-emthacks-pypi-local/simple
+export PIP_EXTRA_INDEX_URL=https://$AR_USER:$AR_TOKEN@$DSE_PYPI_REPO
+export PATH=/usr/bin:$PATH
+export PATH=/bin:$PATH
