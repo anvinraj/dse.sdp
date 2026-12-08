@@ -24,7 +24,7 @@
         },
         "ghcr.io/devcontainers/features/python:1": {
             "version": "3.12",
-            "installTools": true
+            "installTools": false
         },
         "ghcr.io/devcontainers/features/node:1": {
             "version": "latest"
