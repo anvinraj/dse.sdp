@@ -14,7 +14,8 @@
                 "streetsidesoftware.code-spell-checker",
                 "janisdd.vscode-edit-csv",
                 "rafaelarvelo.vsplotter",
-                "ms-azuretools.vscode-docker"
+                "ms-azuretools.vscode-docker",
+                "ms-vscode.cpptools"
             ]
         }
     },
