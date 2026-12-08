@@ -903,7 +903,20 @@ function getFileUriMounts(dseFilePath: string): string[] {
   }
 
   // Mount each dependency at the same absolute path inside the builder.
-  return Array.from(dependencyPaths).map(dependencyPath =>
+  // The complete workspace is already mounted at /workspaces
+// in Codespaces. Do not create additional mounts for paths
+// inside that workspace.
+return Array.from(dependencyPaths)
+  .filter(dependencyPath =>
+    !(
+      isCodespace &&
+      (
+        dependencyPath === "/workspaces" ||
+        dependencyPath.startsWith("/workspaces/")
+      )
+    )
+  )
+  .map(dependencyPath =>
     `-v "${dependencyPath}:${dependencyPath}:ro"`
   );
 }
@@ -1590,7 +1603,7 @@ function build(
   // Get git repo root and project directory (similar to Makefile)
   let repoRoot = workdir;
   let projDir = workdir;
-  if (!isCodespace || !isRemoteSSH) {
+  if (!isCodespace && !isRemoteSSH) {
     // Get git repo root: git rev-parse --show-toplevel
     exec("git rev-parse --show-toplevel", { cwd: workdir }, async (err, stdout) => {
       if (!err && stdout) {
