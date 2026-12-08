@@ -1,0 +1,10 @@
+simulation endtime=10
+channel signal
+
+uses
+dse.sdp file:///mnt/c/Users/NUZ2KOR/Desktop/SDP/ext_enhmt/dse.sdp v0.0.1
+
+model simple Simple
+channel signal data
+file signalgroup.yaml signalgroup.yaml
+

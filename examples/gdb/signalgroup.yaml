@@ -1,0 +1,10 @@
+---
+kind: SignalGroup
+metadata:
+  name: data
+  labels:
+    model: simple
+    channel: data
+spec:
+  signals:
+    - signal: counter
