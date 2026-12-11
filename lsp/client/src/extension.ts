@@ -422,46 +422,134 @@ export function activate(context: vscode.ExtensionContext) {
           throw new Error("Windows simulations must be debugged from a Windows VS Code extension host.");
         }
 
-        const modelLibraryDir = path.join(
-          projectDirForRun,
-          "out",
-          "sim",
-          "model",
-          modelNameLower,
-          "lib"
-        );
 
-        // Select the library according to the simulation package.
-        const libraryCandidates = windowsSimulation
-          ? [`lib${modelNameLower}.dll`]
-          : [`lib${modelNameLower}.so`];
+        const simDir = path.join(projectDirForRun, "out", "sim");
 
-        let modelLibraryPath = windowsSimulation && modelNameLower === "simbus"
-          ? path.join(projectDirForRun, "out", "sim", "bin", "x64", "simbus.exe")
-          : libraryCandidates
-            .map(file => path.join(modelLibraryDir, file))
-            .find(fs.existsSync);
+        const modelLibraryDirs = [
+          path.join(
+            simDir,
+            "model",
+            modelNameLower,
+            "lib"
+          ),
+          path.join(
+            simDir,
+            "model",
+            modelNameLower,
+            "bin"
+          )
+        ];
 
-        // Fall back to discovering the library if its name differs.
-        if (!modelLibraryPath && fs.existsSync(modelLibraryDir)) {
-          const expectedExtension = windowsSimulation ? ".dll" : ".so";
+        const expectedExtension = windowsSimulation ? ".dll" : ".so";
+        const expectedLibraryName = `lib${modelNameLower}${expectedExtension}`;
 
-          const libraries = fs.readdirSync(modelLibraryDir).filter(file =>
-            path.extname(file).toLowerCase() === expectedExtension
-          );
+        let modelLibraryPath: string | undefined;
 
-          if (libraries.length === 1) {
-            modelLibraryPath = path.join(modelLibraryDir, libraries[0]);
-          } else if (libraries.length > 1) {
-            throw new Error(
-              `Multiple model libraries found in ${modelLibraryDir}: ${libraries.join(", ")}`
-            );
+        // Check lib first, then bin.
+        // Use the first directory containing matching libraries.
+        let libraries: string[] = [];
+
+        for (const dir of modelLibraryDirs) {
+          if (!fs.existsSync(dir)) {
+            continue;
+          }
+
+          libraries = fs.readdirSync(dir)
+            .filter(file =>
+              path.extname(file).toLowerCase() === expectedExtension
+            )
+            .map(file => path.join(dir, file));
+
+          if (libraries.length > 0) {
+            break;
           }
         }
 
-        if (!modelLibraryPath || !fs.existsSync(modelLibraryPath)) {
-          throw new Error(`Model library not found in ${modelLibraryDir}`);
+        // Automatically select when only one library is found.
+        if (libraries.length === 1) {
+          modelLibraryPath = libraries[0];
         }
+
+        // Ask the user when multiple libraries are found.
+        else if (libraries.length > 1) {
+          const sortedLibraries = [
+            ...libraries.filter(
+              file => path.basename(file).toLowerCase() === expectedLibraryName
+            ),
+            ...libraries.filter(
+              file => path.basename(file).toLowerCase() !== expectedLibraryName
+            )
+          ];
+
+          const selectedLibrary = await vscode.window.showQuickPick(
+            sortedLibraries.map(libraryPath => ({
+              label: path.basename(libraryPath),
+              description: path.dirname(libraryPath),
+              detail: libraryPath,
+              libraryPath
+            })),
+            {
+              title: "DSE Debug: Select Model Library",
+              placeHolder: `Multiple ${expectedExtension} files found. Select the model library.`,
+              ignoreFocusOut: true,
+              matchOnDescription: true
+            }
+          );
+
+          if (!selectedLibrary) {
+            console.log("Model library selection cancelled.");
+            return undefined;
+          }
+
+          modelLibraryPath = selectedLibrary.libraryPath;
+        }
+
+        // If no library was found, ask the user to browse manually.
+        if (!modelLibraryPath) {
+          const message =
+            `Model library for "${modelName}" was not found in:\n` +
+            modelLibraryDirs.join("\n");
+
+          const action = await vscode.window.showWarningMessage(
+            message,
+            "Select Library",
+            "Cancel"
+          );
+
+          if (action !== "Select Library") {
+            return undefined;
+          }
+
+          modelLibraryPath = await selectModelLibrary(
+            modelName,
+            windowsSimulation,
+            modelLibraryDirs.find(dir => fs.existsSync(dir)) ||
+            modelLibraryDirs[0]
+          );
+
+          if (!modelLibraryPath) {
+            console.log("Model library selection cancelled.");
+            return undefined;
+          }
+        }
+
+        // Final validation.
+        if (!fs.existsSync(modelLibraryPath)) {
+          vscode.window.showErrorMessage(
+            `Selected model library does not exist: ${modelLibraryPath}`
+          );
+          return undefined;
+        }
+
+        console.log("Selected model library:", modelLibraryPath);
+
+        const debuggerLibraryPath =
+          process.platform === "win32" && !windowsSimulation
+            ? convertToMntPath(modelLibraryPath.replace(/\\/g, "/"))
+            : modelLibraryPath;
+
+        config.additionalSOLibSearchPath = path.dirname(debuggerLibraryPath);
+
 
         console.log("Selected model library:", modelLibraryPath);
 
@@ -476,9 +564,67 @@ export function activate(context: vscode.ExtensionContext) {
             windowsSimulation
           );
 
-          if (discovery.unresolved.length > 0) {
+          // Allow the user to retry mapping files that remain unresolved.
+          // Do this before checking whether any files were resolved.
+          while (discovery.unresolved.length > 0) {
+
+            const remainingFiles = discovery.unresolved
+              .map(file => path.posix.basename(file.replace(/\\/g, "/")))
+              .sort((a, b) => a.localeCompare(b, undefined, {
+                sensitivity: "base"
+              }))
+              .map(file => `${file}, `)
+              .join("\n");
+
+            const action = await vscode.window.showWarningMessage(
+              `Some source files could not be mapped:\n\n${remainingFiles}\n\n` +
+              "Locate these files to continue debugging.",
+              "Locate Missing Files",
+              "Cancel Debugging"
+            );
+
+            if (action !== "Locate Missing Files") {
+              return undefined;
+            }
+
+            // Keep a copy of the paths being retried.
+            const filesToRetry = [...discovery.unresolved];
+
+            // Retry ONLY the unresolved files.
+            // Do not call discoverLocalSourceFiles() again.
+            discovery.unresolved = await locateUnresolvedSourceFiles(
+              filesToRetry,
+              discovery.matches,
+              discovery.ambiguous,
+              discovery.manuallySelectedFiles
+            );
+
+            // Open newly mapped files in VS Code.
+            for (const dwarfPath of filesToRetry) {
+
+              const localPath = discovery.matches.get(dwarfPath);
+
+              if (!localPath) {
+                continue;
+              }
+
+              const document = await vscode.workspace.openTextDocument(
+                vscode.Uri.file(localPath)
+              );
+
+              await vscode.window.showTextDocument(document, {
+                preview: false,
+                preserveFocus: false
+              });
+            }
+          }
+
+          // At this point, all required source files have been mapped.
+          if (discovery.matches.size === 0) {
+
             vscode.window.showWarningMessage(
-              "Source file selection was cancelled or some source files could not be located."
+              `No local source files could be located for "${path.basename(modelLibraryPath)}". ` +
+              "Please check whether the selected library contains debug information for the model sources."
             );
             return undefined;
           }
@@ -518,23 +664,10 @@ export function activate(context: vscode.ExtensionContext) {
           const sourceFileMap: Record<string, string> = {};
 
           for (const [dwarfPath, localPath] of discovery.matches) {
-            const dwarfDirectory = /^[a-zA-Z]:[\\/]/.test(dwarfPath)
-              ? path.win32.dirname(dwarfPath)
-              : path.posix.dirname(dwarfPath);
+            const normalizedDwarfPath = dwarfPath.replace(/\\/g, "/");
+            const normalizedLocalPath = path.resolve(localPath);
 
-            const localDirectory = path.dirname(localPath);
-
-            if (
-              sourceFileMap[dwarfDirectory] &&
-              sourceFileMap[dwarfDirectory] !== localDirectory
-            ) {
-              vscode.window.showErrorMessage(
-                `Conflicting source mappings for ${dwarfDirectory}.`
-              );
-              return undefined;
-            }
-
-            sourceFileMap[dwarfDirectory] = localDirectory;
+            sourceFileMap[normalizedDwarfPath] = normalizedLocalPath;
           }
 
           config.sourceFileMap = {
@@ -543,6 +676,13 @@ export function activate(context: vscode.ExtensionContext) {
           };
 
           console.log("DSE source file mapping:", config.sourceFileMap);
+
+        } else {
+          vscode.window.showWarningMessage(
+            `No usable source information found in "${path.basename(modelLibraryPath)}". ` +
+            "Please select a library containing model debug information or rebuild it with -g."
+          );
+          return undefined;
         }
 
         if (windowsSimulation) {
@@ -662,7 +802,43 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.window.showWarningMessage("Please open a DSE file first.");
         return;
       }
+      // Create the root .vscode/launch.json only if it does not exist.
+      const workspaceFolder = vscode.workspace.getWorkspaceFolder(
+        editor.document.uri
+      );
 
+      if (workspaceFolder) {
+        const vscodeDir = path.join(
+          workspaceFolder.uri.fsPath,
+          ".vscode"
+        );
+
+        const workspaceLaunchPath = path.join(
+          vscodeDir,
+          "launch.json"
+        );
+
+        if (!fs.existsSync(workspaceLaunchPath)) {
+          fs.mkdirSync(vscodeDir, { recursive: true });
+
+          const defaultLaunchConfig = {
+            version: "1.0.0",
+            configurations: [
+              {
+                name: "Launch Client",
+                type: "extensionHost",
+                request: "launch"
+              }
+            ]
+          };
+
+          fs.writeFileSync(
+            workspaceLaunchPath,
+            JSON.stringify(defaultLaunchConfig, null, 2) + "\n",
+            "utf8"
+          );
+        }
+      }
       const [
         filePath,
         activeFileExt,
@@ -832,6 +1008,123 @@ export function activate(context: vscode.ExtensionContext) {
   client.start();
 }
 
+type SourceSelection =
+  | { kind: "repository"; path: string }
+  | { kind: "files"; paths: string[] };
+
+
+async function selectSourceInput(
+  unresolvedFiles: string[]
+): Promise<SourceSelection | undefined> {
+  const fileList = unresolvedFiles
+    .map(file => path.posix.basename(file.replace(/\\/g, "/")))
+    .sort((a, b) => a.localeCompare(b, undefined, {
+      sensitivity: "base"
+    }))
+    .map(file => `${file}, `)
+    .join("\n");
+
+  const action = await vscode.window.showInformationMessage(
+    "DSE Debug: Source Files Required." +
+    "The following source files referenced by the model's debug information " +
+    "could not be located automatically:" +
+    fileList +
+    ". Select the source repository root or select the required files individually. " +
+    "Files will be matched automatically by filename where possible.",
+    "Choose Repository",
+    "Select Source File(s)",
+    "Cancel"
+  );
+
+  if (action === "Choose Repository") {
+    const folders = await vscode.window.showOpenDialog({
+      title: "DSE Debug: Select Source Repository Root",
+      openLabel: "Select Repository",
+      canSelectFiles: false,
+      canSelectFolders: true,
+      canSelectMany: false
+    });
+
+    const selectedPath = folders?.[0]?.fsPath;
+
+    return selectedPath
+      ? { kind: "repository", path: selectedPath }
+      : undefined;
+  }
+
+  if (action === "Select Source File(s)") {
+    const files = await vscode.window.showOpenDialog({
+      title: "DSE Debug: Select Required Model Source Files",
+      openLabel: "Select Source Files",
+      canSelectFiles: true,
+      canSelectFolders: false,
+      canSelectMany: true,
+      filters: {
+        "C/C++ Source Files": [
+          "c", "cc", "cpp", "cxx",
+          "h", "hh", "hpp", "hxx"
+        ]
+      }
+    });
+
+    const selectedPaths = files?.map(file => file.fsPath) ?? [];
+
+    return selectedPaths.length > 0
+      ? { kind: "files", paths: selectedPaths }
+      : undefined;
+  }
+
+  console.log("Source selection cancelled.");
+  return undefined;
+}
+
+async function selectModelLibrary(
+  modelName: string,
+  windowsSimulation: boolean,
+  expectedDirectory: string
+): Promise<string | undefined> {
+  const extension = windowsSimulation ? "dll" : "so";
+
+  const selectedFiles = await vscode.window.showOpenDialog({
+    title: `DSE Debug: Select library for ${modelName}`,
+    openLabel: "Select Model Library",
+    canSelectFiles: true,
+    canSelectFolders: false,
+    canSelectMany: false,
+    defaultUri: vscode.Uri.file(
+      fs.existsSync(expectedDirectory)
+        ? expectedDirectory
+        : path.dirname(expectedDirectory)
+    ),
+    filters: {
+      "Model Libraries": [extension]
+    }
+  });
+
+  const selectedPath = selectedFiles?.[0]?.fsPath;
+
+  if (!selectedPath) {
+    return undefined;
+  }
+
+  if (!fs.existsSync(selectedPath)) {
+    vscode.window.showErrorMessage(
+      "Selected model library does not exist."
+    );
+    return undefined;
+  }
+
+  if (path.extname(selectedPath).toLowerCase() !== `.${extension}`) {
+    vscode.window.showErrorMessage(
+      `Please select a .${extension} library.`
+    );
+    return undefined;
+  }
+
+  return selectedPath;
+}
+
+
 
 function getFileUriMounts(dseFilePath: string): string[] {
   const content = fs.readFileSync(dseFilePath, "utf8");
@@ -904,21 +1197,21 @@ function getFileUriMounts(dseFilePath: string): string[] {
 
   // Mount each dependency at the same absolute path inside the builder.
   // The complete workspace is already mounted at /workspaces
-// in Codespaces. Do not create additional mounts for paths
-// inside that workspace.
-return Array.from(dependencyPaths)
-  .filter(dependencyPath =>
-    !(
-      isCodespace &&
-      (
-        dependencyPath === "/workspaces" ||
-        dependencyPath.startsWith("/workspaces/")
+  // in Codespaces. Do not create additional mounts for paths
+  // inside that workspace.
+  return Array.from(dependencyPaths)
+    .filter(dependencyPath =>
+      !(
+        isCodespace &&
+        (
+          dependencyPath === "/workspaces" ||
+          dependencyPath.startsWith("/workspaces/")
+        )
       )
     )
-  )
-  .map(dependencyPath =>
-    `-v "${dependencyPath}:${dependencyPath}:ro"`
-  );
+    .map(dependencyPath =>
+      `-v "${dependencyPath}:${dependencyPath}:ro"`
+    );
 }
 
 
@@ -1408,15 +1701,17 @@ interface SourceDiscoveryResult {
   matches: Map<string, string>;
   ambiguous: Map<string, string[]>;
   unresolved: string[];
+  manuallySelectedFiles: string[];
 }
 
 
-async function discoverLocalSourceFiles(
-  dwarfSourceFiles: string[],
-  forceSelection = false
-): Promise<SourceDiscoveryResult> {
-  const matches = new Map<string, string>();
-  const ambiguous = new Map<string, string[]>();
+async function locateUnresolvedSourceFiles(
+  dwarfPaths: string[],
+  matches: Map<string, string>,
+  ambiguous: Map<string, string[]>,
+  manuallySelectedFiles: string[]
+): Promise<string[]> {
+
   const unresolved: string[] = [];
 
   const openSourceFiles = vscode.workspace.textDocuments.filter(
@@ -1428,99 +1723,287 @@ async function discoverLocalSourceFiles(
       ].includes(path.extname(document.uri.fsPath).toLowerCase())
   );
 
-  for (const dwarfPath of dwarfSourceFiles) {
-    let selectedPath: string | undefined;
+  for (const dwarfPath of dwarfPaths) {
 
-    // Linux: resolve automatically.
-    // Windows: always ask the user to select the source file.
-    if (!forceSelection) {
-      selectedPath = resolveDwarfSourcePath(dwarfPath);
-    }
-
-    if (
-      !selectedPath &&
-      isExternalDwarfSource(dwarfPath, forceSelection)
-    ) {
+    // Skip files that are already mapped.
+    if (matches.has(dwarfPath)) {
       continue;
     }
 
-    if (!selectedPath) {
-      const dwarfFileName = path.win32.basename(dwarfPath).toLowerCase();
+    const dwarfFileName = path.posix
+      .basename(dwarfPath.replace(/\\/g, "/"))
+      .toLowerCase();
 
-      // Show only open files matching the DWARF source filename.
-      const matchingOpenFiles = openSourceFiles.filter(document =>
-        path.basename(document.uri.fsPath).toLowerCase() === dwarfFileName
-      );
+    const quickPickItems: (vscode.QuickPickItem & {
+      filePath?: string;
+      browse?: boolean;
+    })[] = [];
 
-      const quickPickItems: (vscode.QuickPickItem & {
-        filePath?: string;
-        browse?: boolean;
-      })[] = matchingOpenFiles.map(document => ({
-        label: path.basename(document.uri.fsPath),
-        description: document.uri.fsPath,
-        filePath: document.uri.fsPath
-      }));
+    const addCandidate = (candidate: string) => {
+      const candidateFileName = path.basename(candidate).toLowerCase();
+
+      // Only show files with the same filename.
+      if (candidateFileName !== dwarfFileName) {
+        return;
+      }
+
+      // Avoid duplicate entries.
+      if (quickPickItems.some(item =>
+        item.filePath &&
+        path.resolve(item.filePath).toLowerCase() ===
+        path.resolve(candidate).toLowerCase()
+      )) {
+        return;
+      }
 
       quickPickItems.push({
-        label: "$(folder-opened) Browse for another file...",
-        description: "Select the corresponding local source file",
-        browse: true
+        label: path.basename(candidate),
+        description: candidate,
+        filePath: candidate
       });
-      const selected = await vscode.window.showQuickPick(
-        quickPickItems,
-        {
-          title: "DSE Debug: Locate Source File",
-          placeHolder: `Select the local file corresponding to "${dwarfPath}"`,
-          ignoreFocusOut: true,
-          matchOnDescription: true
-        }
-      );
+    };
 
-      if (!selected) {
-        unresolved.push(dwarfPath);
-        continue;
-      }
-
-      selectedPath = selected.filePath;
-
-      if (selected.browse) {
-        const selectedFiles = await vscode.window.showOpenDialog({
-          canSelectFiles: true,
-          canSelectFolders: false,
-          canSelectMany: false,
-          openLabel: "Select Source File",
-          filters: {
-            "C/C++ Source Files": [
-              "c", "cc", "cpp", "cxx",
-              "h", "hh", "hpp", "hxx"
-            ]
-          }
-        });
-
-        selectedPath = selectedFiles?.[0]?.fsPath;
-      }
+    // Include matching files already open in VS Code.
+    for (const document of openSourceFiles) {
+      addCandidate(document.uri.fsPath);
     }
 
-    if (!selectedPath) {
+    // Include previously selected source files.
+    for (const candidate of manuallySelectedFiles) {
+      addCandidate(candidate);
+    }
+
+    // Include ambiguous candidates from the previous repository search.
+    for (const candidate of ambiguous.get(dwarfPath) || []) {
+      addCandidate(candidate);
+    }
+
+    // Always allow the user to browse for another file.
+    quickPickItems.push({
+      label: "$(folder-opened) Browse for another file...",
+      description: "Select the corresponding local source file",
+      browse: true
+    });
+
+    const selected = await vscode.window.showQuickPick(
+      quickPickItems,
+      {
+        title: "DSE Debug: Locate Source File",
+        placeHolder:
+          `Select the local file corresponding to "${dwarfPath}"`,
+        ignoreFocusOut: true,
+        matchOnDescription: true
+      }
+    );
+
+    // User skipped this file.
+    if (!selected) {
       unresolved.push(dwarfPath);
       continue;
     }
 
-    const sourceUri = vscode.Uri.file(selectedPath);
-    const document = await vscode.workspace.openTextDocument(sourceUri);
+    let selectedPath = selected.filePath;
 
-    await vscode.window.showTextDocument(document, {
+    // Browse for a source file.
+    if (selected.browse) {
+      const selectedFiles = await vscode.window.showOpenDialog({
+        title: "DSE Debug: Select Source File",
+        canSelectFiles: true,
+        canSelectFolders: false,
+        canSelectMany: false,
+        openLabel: "Select Source File",
+        filters: {
+          "C/C++ Source Files": [
+            "c", "cc", "cpp", "cxx",
+            "h", "hh", "hpp", "hxx"
+          ]
+        }
+      });
+
+      selectedPath = selectedFiles?.[0]?.fsPath;
+    }
+
+    // No file selected or selected file no longer exists.
+    if (!selectedPath || !fs.existsSync(selectedPath)) {
+      unresolved.push(dwarfPath);
+      continue;
+    }
+
+    // Save the mapping.
+    matches.set(dwarfPath, selectedPath);
+
+    // Keep this file available for subsequent retries.
+    const normalizedSelectedPath = path.resolve(selectedPath).toLowerCase();
+
+    if (!manuallySelectedFiles.some(file =>
+      path.resolve(file).toLowerCase() === normalizedSelectedPath
+    )) {
+      manuallySelectedFiles.push(selectedPath);
+    }
+
+    // Remove any previous ambiguity for this file.
+    ambiguous.delete(dwarfPath);
+
+    console.log(
+      `Mapped DWARF source: ${dwarfPath} -> ${selectedPath}`
+    );
+  }
+
+  return unresolved;
+}
+
+
+
+async function discoverLocalSourceFiles(
+  dwarfSourceFiles: string[],
+  windowsSimulation = false
+): Promise<SourceDiscoveryResult> {
+
+  const matches = new Map<string, string>();
+  const ambiguous = new Map<string, string[]>();
+  const unresolved: string[] = [];
+  const manuallySelectedFiles: string[] = [];
+
+  // Stage 1: Resolve paths that already exist locally.
+  for (const dwarfPath of dwarfSourceFiles) {
+    const localPath = resolveDwarfSourcePath(dwarfPath);
+
+    if (localPath) {
+      matches.set(dwarfPath, localPath);
+    } else if (!isExternalDwarfSource(dwarfPath, windowsSimulation)) {
+      unresolved.push(dwarfPath);
+    }
+  }
+
+  // Stage 2: Ask the user to select a repository or individual files.
+  if (unresolved.length > 0) {
+
+    const selection = await selectSourceInput(unresolved);
+
+    if (!selection) {
+      console.log("Source selection cancelled.");
+
+      return {
+        matches,
+        ambiguous,
+        unresolved,
+        manuallySelectedFiles
+      };
+    }
+
+    let candidateFiles: string[];
+
+    if (selection.kind === "repository") {
+
+      console.log("Selected source repository:", selection.path);
+
+      candidateFiles = findSourceFiles(selection.path);
+
+    } else {
+
+      manuallySelectedFiles.push(...selection.paths);
+
+      console.log(
+        "Manually selected source files:",
+        manuallySelectedFiles
+      );
+
+      candidateFiles = manuallySelectedFiles;
+    }
+
+    // Try to automatically map unresolved DWARF paths.
+    for (const dwarfPath of [...unresolved]) {
+
+      const minMatchComponents =
+        selection.kind === "repository" ? 2 : 1;
+
+      const candidates = findMatchingSourceFiles(
+        dwarfPath,
+        candidateFiles,
+        minMatchComponents
+      );
+
+      if (candidates.length === 1) {
+
+        matches.set(dwarfPath, candidates[0]);
+
+        unresolved.splice(
+          unresolved.indexOf(dwarfPath),
+          1
+        );
+
+        console.log(
+          `Automatically mapped ${dwarfPath} -> ${candidates[0]}`
+        );
+
+      } else if (candidates.length > 1) {
+
+        ambiguous.set(dwarfPath, candidates);
+      }
+    }
+  }
+
+  // Stage 3: Ask the user to resolve unresolved and ambiguous files.
+  const filesToSelect = [
+    ...new Set([
+      ...unresolved,
+      ...ambiguous.keys()
+    ])
+  ];
+
+  const remainingUnresolved = await locateUnresolvedSourceFiles(
+    filesToSelect,
+    matches,
+    ambiguous,
+    manuallySelectedFiles
+  );
+
+  unresolved.length = 0;
+  unresolved.push(...remainingUnresolved);
+
+  // Preserve the original DWARF compilation-unit order.
+  const resolvedSourceFiles = [
+    ...new Set(
+      dwarfSourceFiles
+        .map(dwarfPath => matches.get(dwarfPath))
+        .filter((filePath): filePath is string => Boolean(filePath))
+    )
+  ];
+
+  if (resolvedSourceFiles.length > 0) {
+
+    // The first resolved DWARF source file is the primary file.
+    const primarySourceFile = resolvedSourceFiles[0];
+
+    // Open secondary files without taking focus.
+    for (const localPath of resolvedSourceFiles.slice(1)) {
+
+      const document = await vscode.workspace.openTextDocument(
+        vscode.Uri.file(localPath)
+      );
+
+      await vscode.window.showTextDocument(document, {
+        preview: false,
+        preserveFocus: true
+      });
+    }
+
+    // Open the primary file last and give it focus.
+    const primaryDocument = await vscode.workspace.openTextDocument(
+      vscode.Uri.file(primarySourceFile)
+    );
+
+    await vscode.window.showTextDocument(primaryDocument, {
       preview: false,
       preserveFocus: false
     });
-
-    matches.set(dwarfPath, selectedPath);
   }
 
   return {
     matches,
     ambiguous,
-    unresolved
+    unresolved,
+    manuallySelectedFiles
   };
 }
 
@@ -1785,17 +2268,120 @@ function isExternalDwarfSource(
 function resolveDwarfSourcePath(
   dwarfPath: string
 ): string | undefined {
+  const normalizedPath = dwarfPath.replace(/\\/g, "/");
+
   const candidates = [dwarfPath];
 
-  // Convert WSL mount paths only when the extension host is Windows.
+  // Convert WSL paths to Windows paths when running locally on Windows.
   if (
     process.platform === "win32" &&
-    /^\/mnt\/[a-z]\//i.test(dwarfPath)
+    /^\/mnt\/[a-z]\//i.test(normalizedPath)
   ) {
-    candidates.push(convertToWinPath(dwarfPath));
+    candidates.push(convertToWinPath(normalizedPath));
   }
 
-  return candidates.find(candidate => fs.existsSync(candidate));
+  return candidates.find(candidate =>
+    fs.existsSync(candidate) &&
+    fs.statSync(candidate).isFile()
+  );
+}
+
+function findSourceFiles(root: string): string[] {
+  const sourceFiles: string[] = [];
+
+  const supportedExtensions = new Set([
+    ".c", ".cc", ".cpp", ".cxx",
+    ".h", ".hh", ".hpp", ".hxx"
+  ]);
+
+  const ignoredDirectories = new Set([
+    ".git",
+    "node_modules"
+  ]);
+
+  function scan(directory: string): void {
+    let entries: fs.Dirent[];
+
+    try {
+      entries = fs.readdirSync(directory, {
+        withFileTypes: true
+      });
+    } catch (error) {
+      console.warn(`Unable to scan source directory ${directory}:`, error);
+      return;
+    }
+
+    for (const entry of entries) {
+      const fullPath = path.join(directory, entry.name);
+
+      if (entry.isDirectory()) {
+        if (!ignoredDirectories.has(entry.name)) {
+          scan(fullPath);
+        }
+      } else if (
+        entry.isFile() &&
+        supportedExtensions.has(path.extname(entry.name).toLowerCase())
+      ) {
+        sourceFiles.push(fullPath);
+      }
+    }
+  }
+
+  scan(root);
+
+  console.log(`Discovered ${sourceFiles.length} source files under ${root}`);
+
+  return sourceFiles;
+}
+
+
+
+function findMatchingSourceFiles(
+  dwarfPath: string,
+  localSourceFiles: string[],
+  minMatchComponents = 2
+): string[] {
+  const dwarfParts = dwarfPath
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter(Boolean)
+    .map(part => part.toLowerCase());
+
+  const scoredCandidates = localSourceFiles.map(localPath => {
+    const localParts = localPath
+      .replace(/\\/g, "/")
+      .split("/")
+      .filter(Boolean)
+      .map(part => part.toLowerCase());
+
+    let score = 0;
+
+    // Compare path components from the end.
+    while (
+      score < dwarfParts.length &&
+      score < localParts.length &&
+      dwarfParts[dwarfParts.length - 1 - score] ===
+      localParts[localParts.length - 1 - score]
+    ) {
+      score++;
+    }
+
+    return { localPath, score };
+  });
+
+  const bestScore = Math.max(
+    0,
+    ...scoredCandidates.map(candidate => candidate.score)
+  );
+
+  // Reject weak matches.
+  if (bestScore < minMatchComponents) {
+    return [];
+  }
+
+  return scoredCandidates
+    .filter(candidate => candidate.score === bestScore)
+    .map(candidate => candidate.localPath);
 }
 
 function isWindowsSimulation(activeFileDirPath: string): boolean {
